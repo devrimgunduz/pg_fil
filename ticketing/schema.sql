@@ -226,16 +226,33 @@ CREATE INDEX scan_ticket_id_idx ON scan (ticket_id);
 --
 
 -- hold_seats: hold up to p_count available seats in a tier for a customer,
--- best rows first. FOR UPDATE SKIP LOCKED makes concurrent buyers skip
--- rows another transaction is holding instead of waiting for it, so a
--- thousand buyers in the same tier each get different seats, at once.
--- Expired holds count as available.
+-- best rows first. Only events with status 'on_sale' accept holds; the
+-- event row is locked FOR SHARE first so a concurrent cancellation or
+-- status change can't race with holding seats. FOR UPDATE SKIP LOCKED
+-- makes concurrent buyers skip rows another transaction is holding instead
+-- of waiting for it, so a thousand buyers in the same tier each get
+-- different seats, at once. Expired holds count as available.
 CREATE FUNCTION hold_seats(p_event_id integer, p_tier_id integer, p_count integer,
                            p_customer_id integer, p_minutes integer DEFAULT 10,
                            p_now timestamptz DEFAULT now())
 RETURNS SETOF event_seat
-LANGUAGE sql
-BEGIN ATOMIC
+LANGUAGE plpgsql AS $$
+DECLARE
+    v_status event_status;
+BEGIN
+    SELECT status INTO v_status
+    FROM event
+    WHERE event_id = p_event_id
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'event % does not exist', p_event_id;
+    END IF;
+    IF v_status <> 'on_sale' THEN
+        RAISE EXCEPTION 'event % is not on sale (status: %)', p_event_id, v_status;
+    END IF;
+
+    RETURN QUERY
     WITH pick AS (
         SELECT es.event_id, es.seat_id
         FROM event_seat es
@@ -253,21 +270,37 @@ BEGIN ATOMIC
     FROM pick
     WHERE es.event_id = pick.event_id AND es.seat_id = pick.seat_id
     RETURNING es.*;
-END;
+END
+$$;
 
 -- buy_held_seats: turn a customer's held seats for an event into an order
--- and tickets. Only holds that haven't expired are bought. They are locked
--- first, so a concurrent hold_seats() can't take one over (once expired)
--- between the statements below, and the order, the tickets and the seats
--- marked sold all cover exactly the same seats.
+-- and tickets. Only events with status 'on_sale' can be bought; the event
+-- row is locked FOR SHARE first so a concurrent cancellation can't race
+-- with the sale. Only holds that haven't expired are bought. They are
+-- locked first, so a concurrent hold_seats() can't take one over (once
+-- expired) between the statements below, and the order, the tickets and
+-- the seats marked sold all cover exactly the same seats.
 CREATE FUNCTION buy_held_seats(p_event_id integer, p_customer_id integer,
                                p_now timestamptz DEFAULT now())
 RETURNS integer
 LANGUAGE plpgsql AS $$
 DECLARE
+    v_status event_status;
     v_order_id integer;
     v_seats integer[];
 BEGIN
+    SELECT status INTO v_status
+    FROM event
+    WHERE event_id = p_event_id
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'event % does not exist', p_event_id;
+    END IF;
+    IF v_status <> 'on_sale' THEN
+        RAISE EXCEPTION 'event % is not on sale (status: %)', p_event_id, v_status;
+    END IF;
+
     SELECT array_agg(seat_id ORDER BY seat_id) INTO v_seats
     FROM (SELECT seat_id FROM event_seat
           WHERE event_id = p_event_id AND held_by = p_customer_id
